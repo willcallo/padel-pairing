@@ -613,3 +613,25 @@ test("match requests: pair vs pair", () => {
     { type: "match", teams: [["Player 21", "Player 22"], ["Player 23", "Player 24"]], time: "14:30" },
     { type: "court", a: "Player 21", b: "Player 30", time: "14:30" }] }), /two game requests at 14:30/);
 });
+
+test("request placement: clear messages for impossible counts, tight ones still fit", () => {
+  const players = roster(27, 0, 5);
+  const trio = (k, extra = {}) => [
+    Object.assign({ type: "partners", a: "Player 00", b: "Player 01", count: k }, extra),
+    { type: "partners", a: "Player 00", b: "Player 02", count: k },
+    { type: "partners", a: "Player 01", b: "Player 02", count: k }];
+  // 6 blocks of 20 min: a trio can make at most 6 partnerings, so 2 each fits and 3 each doesn't
+  for (let seed = 1; seed <= 10; seed++) {
+    const s = E.generate(players, { seed, block: 20, requests: trio(2) });
+    assert.ok(E.requestStatus(s).every(x => x.met));
+    same(E.validate(s).problems, []);
+  }
+  assert.throws(() => E.generate(players, { seed: 1, block: 20, requests: trio(3) }), /only one of those three pairs can play together in each block, so 6 is the most \(2 each\)/);
+  // someone missing a block: the other two can still partner then, so 2 each still fits
+  const p2 = JSON.parse(JSON.stringify(players)); p2["Player 00"].unavailable = ["14:00"];
+  for (let seed = 1; seed <= 10; seed++) assert.ok(E.requestStatus(E.generate(p2, { seed, block: 20, requests: trio(2) })).every(x => x.met));
+  // one person asked into more games than they have blocks
+  assert.throws(() => E.generate(players, { seed: 1, block: 20, requests: [
+    { type: "partners", a: "Player 05", b: "Player 06", count: 4 }, { type: "court", a: "Player 05", b: "Player 07", count: 3 }] }),
+    /Player 05 is in 7 requested games .* but can only play 6 blocks/);
+});

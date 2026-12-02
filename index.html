@@ -766,9 +766,7 @@ label.field input, label.field select { color: var(--ink); font-weight: 400; fon
   // Check requests, then give each copy of each request a block. Manual requests that can't fit throw a
   // PadelError with a plain reason; requests made from sign-ups (auto) are skipped and reported instead.
   function placeRequests(requests, players, times, plan, rng) {
-    const out = [], unplaced = [], busy = {}, away = plan.away;
-    const mark = (ppl, b) => ppl.forEach(n => { (busy[n] = busy[n] || new Set()).add(b); });
-    const free = (ppl, b) => ppl.every(n => !away[n].has(b) && !(busy[n] && busy[n].has(b)));
+    const out = [], unplaced = [], away = plan.away;
     const items = [];
     for (const r of requests) {
       const who = r.type === "group" ? r.members : r.type === "match" ? (r.teams || []).flat() : [r.a, r.b];
@@ -792,29 +790,76 @@ label.field input, label.field select { color: var(--ink); font-weight: 400; fon
       const count = Math.max(1, Math.min(+r.count || 1, times.length));
       for (let i = 0; i < count; i++) items.push({ r, people, copy: i });
     }
-    // set-time requests first, then the most constrained (groups, then the busiest people)
-    items.sort((x, y) => (y.r.time ? 1 : 0) - (x.r.time ? 1 : 0) || y.people.length - x.people.length);
-    for (const it of items) {
-      const { r, people } = it;
-      let b;
-      if (r.time) {
-        b = times.indexOf(r.time);
-        const off = people.find(n => away[n].has(b));
-        if (off) { const msg = `${off} can't play at ${r.time}${!(players[off].unavailable || []).includes(r.time) && players[off].partner ? ` (their partner ${players[off].partner} can't)` : ""}, so the request for ${reqLabel(r)} can't go there.`; if (r.auto) { unplaced.push({ r, why: msg }); continue; } throw new PadelError(msg); }
-        const clash = people.find(n => busy[n] && busy[n].has(b));
-        if (clash) { const msg = `${clash} is in two game requests at ${r.time}. Move one of them to another time.`; if (r.auto) { unplaced.push({ r, why: msg }); continue; } throw new PadelError(msg); }
-      } else {
-        const options = times.map((_, i) => i).filter(i => free(people, i));
-        if (!options.length) {
-          const msg = `No time works for ${reqLabel(r)}${it.copy ? ` a ${it.copy + 1}${it.copy === 1 ? "nd" : "rd"} time` : ""}: there's no block they're all free that isn't already used by another of their requests.`;
-          if (r.auto) { unplaced.push({ r, why: msg }); continue; }
-          throw new PadelError(msg);
-        }
-        b = options[Math.floor(rng() * options.length)];
-      }
-      mark(people, b);
-      out.push(Object.assign({}, r, { block: b, time: times[b], people, copy: it.copy }));
+    // ---- up-front checks that explain impossible requests in plain words
+    const freeBlocks = n => times.length - away[n].size;
+    const demand = {};
+    items.forEach(it => it.people.forEach(n => { (demand[n] = demand[n] || []).push(it); }));
+    for (const n in demand) {
+      if (demand[n].length <= freeBlocks(n)) continue;
+      const parts = {};
+      demand[n].forEach(it => { const k = reqLabel(it.r); parts[k] = (parts[k] || 0) + 1; });
+      const msg = `${n} is in ${demand[n].length} requested games (${Object.entries(parts).map(([k, v]) => `${k} ${v}x`).join(", ")}) but can only play ${freeBlocks(n)} blocks. Set some of them to fewer times.`;
+      if (demand[n].some(it => !it.r.auto)) throw new PadelError(msg);
     }
+    // three people who all ask to partner each other: only one of their pairs can play together per block
+    const pr = requests.filter(r => r.type === "partners" && players[r.a] && players[r.b]);
+    const prKey = (x, y) => (x < y ? x + "\n" + y : y + "\n" + x);
+    const prCount = new Map();
+    pr.forEach(r => prCount.set(prKey(r.a, r.b), (prCount.get(prKey(r.a, r.b)) || 0) + Math.max(1, +r.count || 1)));
+    const prPeople = [...new Set(pr.flatMap(r => [r.a, r.b]))];
+    for (let i = 0; i < prPeople.length; i++) for (let j = i + 1; j < prPeople.length; j++) for (let k = j + 1; k < prPeople.length; k++) {
+      const [x, y, z] = [prPeople[i], prPeople[j], prPeople[k]];
+      const c1 = prCount.get(prKey(x, y)), c2 = prCount.get(prKey(x, z)), c3 = prCount.get(prKey(y, z));
+      if (!c1 || !c2 || !c3) continue;
+      const shared = times.filter((_, bi) => [x, y, z].filter(n => !away[n].has(bi)).length >= 2).length;   // blocks where some pair of them can play
+      if (c1 + c2 + c3 > shared && pr.some(r => !r.auto && [x, y, z].includes(r.a) && [x, y, z].includes(r.b))) {
+        throw new PadelError(`${x}, ${y} and ${z} are set to partner each other ${c1 + c2 + c3} times in total, but only one of those three pairs can play together in each block, so ${shared} is the most (${Math.floor(shared / 3)} each${shared % 3 ? ", plus " + (shared % 3) + " extra" : ""}). Set them to fewer times.`);
+      }
+    }
+
+    // ---- place: most constrained first, retrying with different choices before giving up
+    const tryPlace = r2 => {
+      const busyT = {}, outT = [], unplacedT = [];
+      const markT = (ppl, bi) => ppl.forEach(n => { (busyT[n] = busyT[n] || new Set()).add(bi); });
+      const freeT = (ppl, bi) => ppl.every(n => !away[n].has(bi) && !(busyT[n] && busyT[n].has(bi)));
+      let fail = null;
+      const failItem = (it, msg) => { if (it.r.auto) { unplacedT.push({ r: it.r, why: msg }); return false; } fail = fail || msg; return true; };
+      for (const it of items.filter(x => x.r.time)) {
+        const { r, people } = it, bi = times.indexOf(r.time);
+        const off = people.find(n => away[n].has(bi));
+        if (off) { if (failItem(it, `${off} can't play at ${r.time}${!(players[off].unavailable || []).includes(r.time) && players[off].partner ? ` (their partner ${players[off].partner} can't)` : ""}, so the request for ${reqLabel(r)} can't go there.`)) break; continue; }
+        const clash = people.find(n => busyT[n] && busyT[n].has(bi));
+        if (clash) { if (failItem(it, `${clash} is in two game requests at ${r.time}. Move one of them to another time.`)) break; continue; }
+        markT(people, bi);
+        outT.push(Object.assign({}, r, { block: bi, time: times[bi], people, copy: it.copy }));
+      }
+      let pending = fail ? [] : items.filter(x => !x.r.time);
+      while (pending.length) {
+        const scored = pending.map(it => ({ it, opts: times.map((_, i) => i).filter(i => freeT(it.people, i)), tie: r2() }));
+        scored.sort((x, y) => x.opts.length - y.opts.length || y.it.people.length - x.it.people.length || x.tie - y.tie);
+        const { it, opts } = scored[0];
+        pending = pending.filter(x => x !== it);
+        if (!opts.length) {
+          const n = it.copy + 1;
+          const msg = `Couldn't find a time for ${reqLabel(it.r)}${it.copy ? ` a ${n}${n === 2 ? "nd" : n === 3 ? "rd" : "th"} time` : ""}: their other requests already use every block they're all free. Set some requests to fewer times.`;
+          if (failItem(it, msg)) break;
+          continue;
+        }
+        const bi = opts[Math.floor(r2() * opts.length)];
+        markT(it.people, bi);
+        outT.push(Object.assign({}, it.r, { block: bi, time: times[bi], people: it.people, copy: it.copy }));
+      }
+      return { outT, unplacedT, fail };
+    };
+    let best = null;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      const res = tryPlace(attempt === 0 ? rng : makeRng(Math.floor(rng() * 1e9) + attempt));
+      const score = (res.fail ? 1000 : 0) + res.unplacedT.length;
+      if (!best || score < best.score) best = Object.assign(res, { score });
+      if (score === 0) break;
+    }
+    if (best.fail) throw new PadelError(best.fail);
+    out.push(...best.outT); unplaced.push(...best.unplacedT);
     times.forEach((t, b) => {
       const ppl = new Set();
       out.filter(r => r.block === b).forEach(r => r.people.forEach(n => { ppl.add(n); if (players[n].partner) ppl.add(players[n].partner); }));
@@ -2344,12 +2389,13 @@ label.field input, label.field select { color: var(--ink); font-weight: 400; fon
     try {
       state.schedule = E.generate(enginePlayers(), Object.assign({}, state.settings, { openCourts: openCourts(), requests: engineRequests(), seed: seed == null ? null : seed, date: state.settings.date }));
       state.stale = false; state.changes = []; state.history = [];
+      state.notes = state.notes.filter(n => !n.sched);
       ui.block = 0; ui.highlight = new Set();
       save(); setTab("schedule"); renderAll();
       const chk = E.validate(state.schedule);
       toast(chk.problems.length ? "Something's off with this schedule. Press Shuffle again before posting it." : "Schedule made");
     } catch (e) {
-      if (e instanceof E.PadelError) { state.notes = [{ level: "warn", text: e.message }].concat(state.notes.filter(n => n.level !== "warn" || !n.text.includes("playing slots"))); renderNotes(); toast("Couldn't make the schedule, see the message at the top"); window.scrollTo({ top: 0, behavior: "smooth" }); }
+      if (e instanceof E.PadelError) { state.notes = [{ level: "warn", text: e.message, sched: true }].concat(state.notes.filter(n => !n.sched && !(n.level === "warn" && n.text.includes("playing slots")))); renderNotes(); toast("Couldn't make the schedule, see the message at the top"); window.scrollTo({ top: 0, behavior: "smooth" }); }
       else { console.error(e); toast("Something went wrong making the schedule"); }
     }
   }
