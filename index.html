@@ -149,6 +149,8 @@ label.field { display: flex; flex-direction: column; gap: 5px; font-size: 13px; 
 .req-row select { min-width: 0; }
 .team-label { font-size: 13px; font-weight: 600; color: var(--muted); min-width: 72px; }
 .req-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.req-list li .req-ctl { display: flex; align-items: center; gap: 6px; flex: none; }
+.req-list li select { padding: 5px 8px; font-size: 13px; }
 .req-list li { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 12px; border-radius: 12px; background: var(--fill); font-size: 14px; }
 .req-list .when { color: var(--muted); font-size: 13px; }
 .pick { border: 0; background: var(--surface); color: var(--ink); border-radius: 8px; padding: 3px 8px; margin: 1px 0; cursor: pointer; font: inherit; box-shadow: inset 0 0 0 1px var(--line); }
@@ -340,6 +342,11 @@ label.field input, label.field select { color: var(--ink); font-weight: 400; fon
         <select id="reqTime" aria-label="When"></select>
         <select id="reqCount" aria-label="How many times"><option value="1">Once</option><option value="2">2 times</option><option value="3">3 times</option></select>
         <button class="btn primary" type="button" id="reqAdd">Add request</button>
+      </div>
+      <div class="row req-row" id="allGroupsRow" hidden>
+        <span class="team-label" style="min-width:0">All groups play together</span>
+        <select id="allGroups" aria-label="How many times every group plays together"></select>
+        <span class="hint" id="allGroupsHint"></span>
       </div>
       <ul class="req-list" id="reqList"></ul>
     </div>
@@ -1988,15 +1995,15 @@ label.field input, label.field select { color: var(--ink); font-weight: 400; fon
   function reqText(r) {
     const word = { partners: "partners", opponents: "opponents", court: "on the same court" };
     const n = r.count || 1, times = n > 1 ? ` ${n} times` : "";
-    if (r.type === "group") return `<b>Group:</b> ${r.members.map(byId).filter(Boolean).map(x => esc(x.name)).join(", ")} <span class="when">· together on one court${times || " once"}${r.auto ? " · from sign-ups" : ""}</span>`;
+    if (r.type === "group") return `<b>Group:</b> ${r.members.map(byId).filter(Boolean).map(x => esc(x.name)).join(", ")} <span class="when">· together on one court${r.auto ? " · from sign-ups" : ""}</span>`;
     if (r.type === "match") {
       const ids = r.teams.flat(), team = t => t.map(id => `<b>${esc(byId(id).name)}</b>`).join(" & ");
       const splits = ids.map(byId).filter(x => x.partner && !r.teams.some(t => t.includes(x.id) && t.includes(x.partner))).map(x => `${x.name} & ${byId(x.partner).name} split for that game`);
-      return `<b>Match:</b> ${team(r.teams[0])} vs ${team(r.teams[1])} <span class="when">· ${n > 1 ? n + " times" : "once"} · ${r.time ? "at " + r.time : "any time"}${splits.length ? " · " + esc(splits.join(", ")) : ""}</span>`;
+      return `<b>Match:</b> ${team(r.teams[0])} vs ${team(r.teams[1])} <span class="when">· ${r.time ? "at " + r.time : "any time"}${splits.length ? " · " + esc(splits.join(", ")) : ""}</span>`;
     }
     const A = byId(r.a), B = byId(r.b);
     const pairNote = [A, B].filter(x => x.partner && x.partner !== (x === A ? B.id : A.id)).map(x => `${x.name} & ${byId(x.partner).name} split for that game`);
-    return `<b>${esc(A.name)}</b> & <b>${esc(B.name)}</b> ${word[r.type]}${times} <span class="when">· ${r.time ? "at " + r.time : "any time"}${r.auto ? " · from sign-ups (shared partner)" : ""}${pairNote.length && r.type === "partners" ? " · " + esc(pairNote.join(", ")) : ""}</span>`;
+    return `<b>${esc(A.name)}</b> & <b>${esc(B.name)}</b> ${word[r.type]} <span class="when">· ${r.time ? "at " + r.time : "any time"}${r.auto ? " · from sign-ups (shared partner)" : ""}${pairNote.length && r.type === "partners" ? " · " + esc(pairNote.join(", ")) : ""}</span>`;
   }
   let reqType = "partners";
   function renderRequests() {
@@ -2016,8 +2023,18 @@ label.field input, label.field select { color: var(--ink); font-weight: 400; fon
     document.querySelectorAll("#reqType [data-t]").forEach(b => b.setAttribute("aria-pressed", b.dataset.t === reqType));
     $("reqTeam1").hidden = !match; $("reqTeam2Row").hidden = !match;
     state.requests = (state.requests || []).filter(reqValid);
+    const nb = Math.max(1, ts.length || 8);
+    const countOpts = cur => Array.from({ length: nb }, (_, i) => i + 1).map(k => `<option value="${k}"${k === cur ? " selected" : ""}>${k === 1 ? "Once" : k + " times"}</option>`).join("");
     $("reqList").innerHTML = state.requests.map(r => `<li><span>${reqText(r)}</span>
-        <button type="button" class="icon-btn" data-req="${r.id}" aria-label="Remove request">&times;</button></li>`).join("");
+        <span class="req-ctl"><select id="rc-${r.id}" data-count="${r.id}" aria-label="How many times">${countOpts(Math.min(r.count || 1, nb))}</select>
+        <button type="button" class="icon-btn" data-req="${r.id}" aria-label="Remove request">&times;</button></span></li>`).join("");
+    const groups = state.requests.filter(r => r.type === "group");
+    $("allGroupsRow").hidden = !groups.length;
+    if (groups.length) {
+      const cs = [...new Set(groups.map(r => r.count || 2))];
+      $("allGroups").innerHTML = (cs.length > 1 ? `<option value="">Mixed</option>` : "") + countOpts(cs.length === 1 ? Math.min(cs[0], nb) : -1);
+      $("allGroupsHint").textContent = `of ${nb} blocks`;
+    }
     $("reqPanel").hidden = state.players.length < 2;
   }
   $("reqType").addEventListener("click", e => { const b = e.target.closest("[data-t]"); if (!b) return; reqType = b.dataset.t; renderRequests(); });
@@ -2053,6 +2070,21 @@ label.field input, label.field select { color: var(--ink); font-weight: 400; fon
     if (state.schedule) state.stale = true;
     save(); renderRequests(); renderCapacity();
     toast(`Request added. Press ${state.schedule ? "Shuffle again" : "Make schedule"} to use it.`);
+  });
+  function setCounts(ids, k) {
+    state.requests.forEach(r => { if (ids.includes(r.id)) r.count = k; });
+    if (state.schedule) state.stale = true;
+    save(); withFocus(() => { renderRequests(); renderCapacity(); });
+  }
+  $("reqList").addEventListener("change", e => {
+    const el = e.target.closest("[data-count]");
+    if (el) setCounts([el.dataset.count], +el.value || 1);
+  });
+  $("allGroups").addEventListener("change", e => {
+    const k = +e.target.value;
+    if (!k) return;
+    setCounts(state.requests.filter(r => r.type === "group").map(r => r.id), k);
+    toast(`Every group now plays together ${k === 1 ? "once" : k + " times"}. Press ${state.schedule ? "Shuffle again" : "Make schedule"} to use it.`);
   });
   $("reqList").addEventListener("click", e => {
     const b = e.target.closest("[data-req]");
